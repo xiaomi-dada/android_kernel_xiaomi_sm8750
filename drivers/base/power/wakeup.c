@@ -18,6 +18,8 @@
 #include <linux/irq.h>
 #include <linux/irqdesc.h>
 #include <linux/wakeup_reason.h>
+#include <linux/moduleparam.h>
+#include <linux/string.h>
 #include <trace/events/power.h>
 
 #include "power.h"
@@ -581,8 +583,120 @@ static void wakeup_source_activate(struct wakeup_source *ws)
  * @ws: Wakeup source to report the event for.
  * @hard: If set, abort suspends in progress and wake up from suspend-to-idle.
  */
+/*
+ * Divine kernel: wakelock blocker (Dipsan).
+ * Wakeup sources whose name is listed in divine_wakelock.blocklist are not
+ * activated, so they cannot keep the system out of suspend.  Empty by default.
+ *   /sys/module/divine_wakelock/parameters/blocklist      (rw, "name1;name2")
+ *   /sys/module/divine_wakelock/parameters/blocked_count  (ro)
+ */
+#undef MODULE_PARAM_PREFIX
+#define MODULE_PARAM_PREFIX "divine_wakelock."
+
+#define DIVINE_WL_MAX	32
+#define DIVINE_WL_NAMELEN	64
+#define DIVINE_WL_BUFLEN	(DIVINE_WL_MAX * DIVINE_WL_NAMELEN)
+
+static DEFINE_RAW_SPINLOCK(divine_wl_lock);
+static char divine_wl_names[DIVINE_WL_MAX][DIVINE_WL_NAMELEN];
+static int divine_wl_count;
+static char divine_wl_raw[DIVINE_WL_BUFLEN];
+static unsigned long divine_wl_blocked;
+
+static bool divine_wl_is_blocked(const char *name)
+{
+	unsigned long flags;
+	bool hit = false;
+	int i;
+
+	if (!name || !READ_ONCE(divine_wl_count))
+		return false;
+
+	raw_spin_lock_irqsave(&divine_wl_lock, flags);
+	for (i = 0; i < divine_wl_count; i++) {
+		if (!strcmp(name, divine_wl_names[i])) {
+			hit = true;
+			divine_wl_blocked++;
+			break;
+		}
+	}
+	raw_spin_unlock_irqrestore(&divine_wl_lock, flags);
+	return hit;
+}
+
+struct divine_wl_scratch {
+	char names[DIVINE_WL_MAX][DIVINE_WL_NAMELEN];
+	char buf[DIVINE_WL_BUFLEN];
+};
+
+static int divine_wl_set(const char *val, const struct kernel_param *kp)
+{
+	struct divine_wl_scratch *sc;
+	char *cur, *tok;
+	unsigned long flags;
+	int n = 0, ret = 0;
+
+	sc = kzalloc(sizeof(*sc), GFP_KERNEL);
+	if (!sc)
+		return -ENOMEM;
+
+	if (strscpy(sc->buf, val, sizeof(sc->buf)) < 0) {
+		ret = -E2BIG;
+		goto out;
+	}
+
+	cur = sc->buf;
+	while ((tok = strsep(&cur, ";,\n")) != NULL) {
+		tok = strim(tok);
+		if (!*tok)
+			continue;
+		if (n >= DIVINE_WL_MAX) {
+			ret = -ENOSPC;
+			goto out;
+		}
+		if (strscpy(sc->names[n], tok, DIVINE_WL_NAMELEN) < 0) {
+			ret = -ENAMETOOLONG;
+			goto out;
+		}
+		n++;
+	}
+
+	raw_spin_lock_irqsave(&divine_wl_lock, flags);
+	memcpy(divine_wl_names, sc->names, sizeof(divine_wl_names));
+	WRITE_ONCE(divine_wl_count, n);
+	strscpy(divine_wl_raw, val, sizeof(divine_wl_raw));
+	strim(divine_wl_raw);
+	raw_spin_unlock_irqrestore(&divine_wl_lock, flags);
+
+	pr_info("divine_wakelock: blocking %d wakeup source(s)\n", n);
+out:
+	kfree(sc);
+	return ret;
+}
+
+static int divine_wl_get(char *buffer, const struct kernel_param *kp)
+{
+	unsigned long flags;
+	int len;
+
+	raw_spin_lock_irqsave(&divine_wl_lock, flags);
+	len = scnprintf(buffer, PAGE_SIZE, "%s\n", divine_wl_raw);
+	raw_spin_unlock_irqrestore(&divine_wl_lock, flags);
+	return len;
+}
+
+static const struct kernel_param_ops divine_wl_ops = {
+	.set = divine_wl_set,
+	.get = divine_wl_get,
+};
+module_param_cb(blocklist, &divine_wl_ops, NULL, 0644);
+module_param_named(blocked_count, divine_wl_blocked, ulong, 0444);
+
 static void wakeup_source_report_event(struct wakeup_source *ws, bool hard)
 {
+	if (divine_wl_is_blocked(ws->name))
+		return;
+
 	ws->event_count++;
 	/* This is racy, but the counter is approximate anyway. */
 	if (events_check_enabled)
