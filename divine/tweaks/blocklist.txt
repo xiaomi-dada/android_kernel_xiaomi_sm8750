@@ -1,0 +1,3 @@
+# Divine wakelock blocklist - one wakeup source name per line, then reboot.
+# Find drainers with: su -c sh /data/adb/divine/divine-wakelocks.sh
+# Never block network (*rx*, wlan*, ipa*, rmnet*), alarmtimer or PowerManagerService.*
